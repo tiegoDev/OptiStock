@@ -6,8 +6,6 @@ import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
-import android.content.pm.PackageInfo;
-import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
@@ -60,6 +58,17 @@ import android.widget.Toast;
 
 import androidx.appcompat.app.AppCompatActivity;
 
+import com.android.billingclient.api.AcknowledgePurchaseParams;
+import com.android.billingclient.api.BillingClient;
+import com.android.billingclient.api.BillingClientStateListener;
+import com.android.billingclient.api.BillingFlowParams;
+import com.android.billingclient.api.BillingResult;
+import com.android.billingclient.api.PendingPurchasesParams;
+import com.android.billingclient.api.ProductDetails;
+import com.android.billingclient.api.Purchase;
+import com.android.billingclient.api.PurchasesUpdatedListener;
+import com.android.billingclient.api.QueryProductDetailsParams;
+import com.android.billingclient.api.QueryPurchasesParams;
 import com.google.mlkit.vision.barcode.common.Barcode;
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions;
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning;
@@ -85,6 +94,7 @@ import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Calendar;
+import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.Iterator;
@@ -150,6 +160,7 @@ public class MainActivity extends AppCompatActivity {
     private String selectedCategoryFilter = "ALL";
     private boolean onlyLowStockFilter = false;
     private int lowStockThreshold = 3;
+    private int sortMode = 0; // 0 = Récents, 1 = Nom A-Z, 2 = Stock croissant
     private InventoryAdapter adapter;
     private SharedPreferences prefs;
 
@@ -157,6 +168,7 @@ public class MainActivity extends AppCompatActivity {
     private boolean usePrices = false;
     private boolean useScanner = true;
     private String langPref = "SYS";
+    private String currencySymbol = "€";
     private String searchQuery = "";
     private String smtpHost = "smtp.gmail.com";
     private String smtpPort = "587";
@@ -167,10 +179,13 @@ public class MainActivity extends AppCompatActivity {
     private double lastExitTotal = 0.0;
     private double sessionExitTotal = 0.0;
 
-    // Configuration des 2 éditions : Essai gratuit de 14 jours vs Version Pro (Aucun prix mentionné)
-    private static final String PRO_PACKAGE_NAME = "com.godev.optistock.pro";
-    private static final String TRIAL_PROVIDER_URI = "content://com.godev.optistock.trial.provider/backup";
-    private static final long TRIAL_DURATION_MS = 14L * 24L * 60L * 60L * 1000L;
+    // Monétisation freemium : 15 produits et 1 stock gratuits, déblocage Pro via Google Play Billing v7
+    private static final int FREE_MAX_PRODUCTS = 15;
+    private static final int FREE_MAX_STOCKS = 1;
+    private static final String SKU_PRO_LIFETIME = "optistock_lifetime_pro";
+    private BillingClient billingClient;
+    private ProductDetails proProductDetails;
+    private String dynamicProPrice = "";
 
     private static final int REQ_EXPORT_STOCKS_PDF = 1001;
     private static final int REQ_TAKE_PHOTO = 1002;
@@ -194,10 +209,10 @@ public class MainActivity extends AppCompatActivity {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
     private LinearLayout rootLayout, headerCard, actionRowLayout, subHeaderLayout, statsRefsCard, statsUnitsCard, statsLowCard, emptyContainer, exitTotalBanner, bottomBarLayout;
-    private TextView titleText, subtitleText, trialBannerText, statsRefsValue, statsRefsLabel, statsUnitsValue, statsUnitsLabel, statsLowValue, statsLowLabel, emptyText, exitTotalText;
+    private TextView titleText, subtitleText, proBannerText, stockValueBanner, statsRefsValue, statsRefsLabel, statsUnitsValue, statsUnitsLabel, statsLowValue, statsLowLabel, emptyText, exitTotalText;
     private ImageView headerLogo, emptyLogo;
     private EditText searchInput;
-    private Button btnEntry, btnExit, btnHistory, btnExport, btnOptions, btnStockSelector, btnCatFilter, btnOpenReceipt;
+    private Button btnSort, btnEntry, btnExit, btnHistory, btnExport, btnOptions, btnStockSelector, btnCatFilter, btnOpenReceipt;
     private ListView listView;
 
     @Override
@@ -205,15 +220,13 @@ public class MainActivity extends AppCompatActivity {
         super.onCreate(savedInstanceState);
         prefs = getSharedPreferences("OptiStockPrefs", MODE_PRIVATE);
 
-        if (BuildConfig.IS_PRO_VERSION) {
-            tryAutoMigrateFromTrialVersion();
-        }
-
         isDarkMode = prefs.getBoolean("darkMode", true);
         usePrices = prefs.getBoolean("usePrices", false);
         useScanner = prefs.getBoolean("useScanner", true);
         lowStockThreshold = prefs.getInt("lowStockThreshold", 3);
         langPref = prefs.getString("langPref", "SYS");
+        currencySymbol = prefs.getString("currencySymbol", "€");
+        sortMode = prefs.getInt("sortMode", 0);
         smtpHost = prefs.getString("smtpHost", "smtp.gmail.com");
         smtpPort = prefs.getString("smtpPort", "587");
         senderEmail = prefs.getString("senderEmail", "");
@@ -222,36 +235,9 @@ public class MainActivity extends AppCompatActivity {
         customLogoPath = prefs.getString("customLogoPath", "");
 
         styleSystemBars();
-        initTrialTimestamp();
+        initBilling();
         loadData();
         showSplashScreen();
-    }
-
-    private void tryAutoMigrateFromTrialVersion() {
-        if (prefs.getBoolean("autoMigratedFromTrial", false)) return;
-        try {
-            Cursor cursor = getContentResolver().query(Uri.parse(TRIAL_PROVIDER_URI), null, null, null, null);
-            if (cursor != null) {
-                if (cursor.moveToFirst()) {
-                    String payload = cursor.getString(0);
-                    if (payload != null && !payload.isEmpty()) {
-                        JSONObject backup = new JSONObject(payload);
-                        String invStr = backup.optString("inventory_json", "[]");
-                        String savedShop = backup.optString("shopName", "");
-                        if (!invStr.equals("[]") || !savedShop.isEmpty() || !backup.optString("clients_json", "[]").equals("[]")) {
-                            applyBackupJsonObject(backup);
-                            prefs.edit().putBoolean("autoMigratedFromTrial", true).apply();
-                            mainHandler.postDelayed(() -> Toast.makeText(
-                                    MainActivity.this,
-                                    "✅ Toutes vos données et photos ont été transférées automatiquement depuis la version d'essai !",
-                                    Toast.LENGTH_LONG
-                            ).show(), 3600);
-                        }
-                    }
-                }
-                cursor.close();
-            }
-        } catch (Exception ignored) {}
     }
 
     private void styleSystemBars() {
@@ -264,48 +250,186 @@ public class MainActivity extends AppCompatActivity {
         } catch (Exception ignored) {}
     }
 
-    private void initTrialTimestamp() {
-        long start = prefs.getLong("trialStartMs", 0L);
-        if (start == 0L) {
-            try {
-                PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
-                start = pi.firstInstallTime > 0 ? pi.firstInstallTime : System.currentTimeMillis();
-            } catch (Exception e) {
-                start = System.currentTimeMillis();
+    private boolean isProUnlocked() {
+        boolean debugBypass = BuildConfig.DEBUG && prefs.getBoolean("debugProBypass", false);
+        return prefs.getBoolean("isProUnlocked", false) || debugBypass;
+    }
+
+    // ==================== GOOGLE PLAY BILLING V7 ====================
+
+    private void initBilling() {
+        PurchasesUpdatedListener listener = (billingResult, purchases) -> {
+            if (billingResult.getResponseCode() == BillingClient.BillingResponseCode.OK && purchases != null) {
+                for (Purchase purchase : purchases) {
+                    handlePurchase(purchase);
+                }
             }
-            prefs.edit().putLong("trialStartMs", start).apply();
+        };
+
+        PendingPurchasesParams pendingParams = PendingPurchasesParams.newBuilder()
+                .enableOneTimeProducts()
+                .build();
+
+        billingClient = BillingClient.newBuilder(this)
+                .setListener(listener)
+                .enablePendingPurchases(pendingParams)
+                .build();
+
+        billingClient.startConnection(new BillingClientStateListener() {
+            @Override
+            public void onBillingSetupFinished(BillingResult billingResult) {
+                if (billingResult.getResponseCode() == BillingClient.BillingResponseCode.OK) {
+                    queryProProductDetails();
+                    checkExistingPurchases();
+                }
+            }
+            @Override
+            public void onBillingServiceDisconnected() {}
+        });
+    }
+
+    private void queryProProductDetails() {
+        if (billingClient == null || !billingClient.isReady()) return;
+        QueryProductDetailsParams.Product product = QueryProductDetailsParams.Product.newBuilder()
+                .setProductId(SKU_PRO_LIFETIME)
+                .setProductType(BillingClient.ProductType.INAPP)
+                .build();
+        QueryProductDetailsParams params = QueryProductDetailsParams.newBuilder()
+                .setProductList(Collections.singletonList(product))
+                .build();
+        billingClient.queryProductDetailsAsync(params, (billingResult, productDetailsList) -> {
+            if (billingResult.getResponseCode() == BillingClient.BillingResponseCode.OK && productDetailsList != null && !productDetailsList.isEmpty()) {
+                proProductDetails = productDetailsList.get(0);
+                if (proProductDetails.getOneTimePurchaseOfferDetails() != null) {
+                    dynamicProPrice = proProductDetails.getOneTimePurchaseOfferDetails().getFormattedPrice();
+                }
+            }
+        });
+    }
+
+    private void checkExistingPurchases() {
+        if (billingClient == null || !billingClient.isReady()) return;
+        QueryPurchasesParams params = QueryPurchasesParams.newBuilder()
+                .setProductType(BillingClient.ProductType.INAPP)
+                .build();
+        billingClient.queryPurchasesAsync(params, (billingResult, purchases) -> {
+            if (billingResult.getResponseCode() == BillingClient.BillingResponseCode.OK && purchases != null) {
+                for (Purchase p : purchases) {
+                    handlePurchase(p);
+                }
+            }
+        });
+    }
+
+    private void handlePurchase(Purchase purchase) {
+        if (purchase.getProducts().contains(SKU_PRO_LIFETIME) && purchase.getPurchaseState() == Purchase.PurchaseState.PURCHASED) {
+            if (!purchase.isAcknowledged()) {
+                AcknowledgePurchaseParams ackParams = AcknowledgePurchaseParams.newBuilder()
+                        .setPurchaseToken(purchase.getPurchaseToken())
+                        .build();
+                billingClient.acknowledgePurchase(ackParams, result -> {});
+            }
+            prefs.edit().putBoolean("isProUnlocked", true).apply();
+            mainHandler.post(() -> {
+                Toast.makeText(MainActivity.this, tr("pro_unlocked_toast"), Toast.LENGTH_LONG).show();
+                applyThemeAndLang();
+            });
         }
     }
 
-    private boolean isProUnlocked() {
-        return BuildConfig.IS_PRO_VERSION;
+    private void launchProPurchaseFlow() {
+        if (billingClient != null && billingClient.isReady() && proProductDetails != null) {
+            BillingFlowParams.ProductDetailsParams pdParams = BillingFlowParams.ProductDetailsParams.newBuilder()
+                    .setProductDetails(proProductDetails)
+                    .build();
+            BillingFlowParams flowParams = BillingFlowParams.newBuilder()
+                    .setProductDetailsParamsList(Collections.singletonList(pdParams))
+                    .build();
+            billingClient.launchBillingFlow(this, flowParams);
+        } else {
+            Toast.makeText(this, tr("billing_pending_msg"), Toast.LENGTH_LONG).show();
+            if (billingClient != null && billingClient.isReady()) {
+                queryProProductDetails();
+                checkExistingPurchases();
+            }
+        }
     }
 
-    private int getRemainingTrialDays() {
-        if (BuildConfig.IS_PRO_VERSION) return 999;
-        long start = prefs.getLong("trialStartMs", System.currentTimeMillis());
-        long elapsed = System.currentTimeMillis() - start;
-        if (elapsed >= TRIAL_DURATION_MS) return 0;
-        long remaining = TRIAL_DURATION_MS - elapsed;
-        return (int) Math.ceil(remaining / (24.0 * 60.0 * 60.0 * 1000.0));
-    }
-
-    private boolean isAccessAllowed() {
-        return isProUnlocked() || getRemainingTrialDays() > 0;
-    }
-
-    private void redirectToProPlayStore() {
+    private void showUpgradeProDialog(String reasonMsg) {
         if (isProUnlocked()) {
             Toast.makeText(this, "⭐ " + tr("pro_version_badge"), Toast.LENGTH_SHORT).show();
             return;
         }
-        try {
-            Intent marketIntent = new Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=" + PRO_PACKAGE_NAME));
-            startActivity(marketIntent);
-        } catch (Exception e) {
-            Intent webIntent = new Intent(Intent.ACTION_VIEW, Uri.parse("https://play.google.com/store/apps/details?id=" + PRO_PACKAGE_NAME));
-            startActivity(webIntent);
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setGravity(Gravity.CENTER_HORIZONTAL);
+        scroll.addView(box);
+
+        if (reasonMsg != null && !reasonMsg.isEmpty()) {
+            TextView reasonTv = new TextView(this);
+            reasonTv.setText(reasonMsg);
+            reasonTv.setTextColor(Color.parseColor("#FDE68A"));
+            reasonTv.setTextSize(13);
+            reasonTv.setTypeface(null, Typeface.BOLD);
+            reasonTv.setGravity(Gravity.CENTER);
+            reasonTv.setPadding(dp(12), dp(10), dp(12), dp(10));
+            reasonTv.setBackground(createGradientBg(Color.parseColor("#78350F"), Color.parseColor("#451A03"), dp(12), dp(1.5f), Color.parseColor("#F59E0B")));
+            LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rLp.setMargins(0, 0, 0, dp(12));
+            box.addView(reasonTv, rLp);
         }
+
+        TextView badge = new TextView(this);
+        badge.setText(tr("pro_offer_badge"));
+        badge.setTextColor(Color.parseColor("#020617"));
+        badge.setTextSize(12);
+        badge.setTypeface(null, Typeface.BOLD);
+        badge.setPadding(dp(14), dp(5), dp(14), dp(5));
+        badge.setBackground(createGradientBg(Color.parseColor("#38BDF8"), Color.parseColor("#0EA5E9"), dp(10), 0, 0));
+        box.addView(badge);
+
+        if (dynamicProPrice != null && !dynamicProPrice.isEmpty()) {
+            TextView priceTv = new TextView(this);
+            priceTv.setText(dynamicProPrice);
+            priceTv.setTextColor(Color.WHITE);
+            priceTv.setTextSize(30);
+            priceTv.setTypeface(null, Typeface.BOLD);
+            priceTv.setPadding(0, dp(10), 0, dp(2));
+            box.addView(priceTv);
+        }
+
+        TextView oneTimeTv = new TextView(this);
+        oneTimeTv.setText(tr("one_time_label"));
+        oneTimeTv.setTextColor(Color.parseColor("#34D399"));
+        oneTimeTv.setTextSize(13);
+        oneTimeTv.setTypeface(null, Typeface.BOLD);
+        oneTimeTv.setPadding(0, dp(6), 0, dp(12));
+        box.addView(oneTimeTv);
+
+        TextView perksTv = new TextView(this);
+        perksTv.setText(tr("pro_perks_list"));
+        perksTv.setTextColor(Color.parseColor("#E2E8F0"));
+        perksTv.setTextSize(13);
+        perksTv.setLineSpacing(dp(4), 1f);
+        box.addView(perksTv);
+
+        String buyLabel = (dynamicProPrice != null && !dynamicProPrice.isEmpty())
+                ? "🔓 " + tr("unlock_pro_short") + " (" + dynamicProPrice + ")"
+                : "🔓 " + tr("unlock_pro_short");
+
+        createStudioDialog(
+                "⭐ OptiStock Pro",
+                scroll,
+                buyLabel,
+                this::launchProPurchaseFlow,
+                tr("restore_btn"),
+                () -> {
+                    checkExistingPurchases();
+                    Toast.makeText(this, tr("checking_purchases"), Toast.LENGTH_SHORT).show();
+                },
+                tr("cancel")
+        ).show();
     }
 
     // ==================== DESIGN 3D RELIEF & COMPOSANTS STUDIO ====================
@@ -492,109 +616,6 @@ public class MainActivity extends AppCompatActivity {
         return dialog;
     }
 
-    // Écran de fin des 14 jours d'essai (Sans aucun prix, avec rappel de ne pas désinstaller la version d'essai avant d'ouvrir la Pro)
-    private void showPaywallUI() {
-        ScrollView scroll = new ScrollView(this);
-        scroll.setBackground(createGradientBg(Color.parseColor("#020617"), Color.parseColor("#0B1736"), 0, 0, 0));
-        scroll.setFillViewport(true);
-
-        LinearLayout container = new LinearLayout(this);
-        container.setOrientation(LinearLayout.VERTICAL);
-        container.setGravity(Gravity.CENTER_HORIZONTAL);
-        container.setPadding(dp(22), dp(32), dp(22), dp(24));
-        scroll.addView(container);
-
-        ImageView logo = new ImageView(this);
-        logo.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        loadHeaderBrandLogoInto(logo);
-        LinearLayout.LayoutParams logoLp = new LinearLayout.LayoutParams(dp(125), dp(125));
-        logoLp.setMargins(0, 0, 0, dp(14));
-        container.addView(logo, logoLp);
-
-        TextView title = new TextView(this);
-        title.setText(tr("trial_expired_title"));
-        title.setTextColor(Color.WHITE);
-        title.setTextSize(21);
-        title.setTypeface(null, Typeface.BOLD);
-        title.setGravity(Gravity.CENTER);
-        container.addView(title);
-
-        TextView sub = new TextView(this);
-        sub.setText(tr("trial_expired_sub"));
-        sub.setTextColor(Color.parseColor("#94A3B8"));
-        sub.setTextSize(13.5f);
-        sub.setGravity(Gravity.CENTER);
-        sub.setPadding(0, dp(6), 0, dp(16));
-        container.addView(sub);
-
-        LinearLayout offerCard = new LinearLayout(this);
-        offerCard.setOrientation(LinearLayout.VERTICAL);
-        offerCard.setGravity(Gravity.CENTER);
-        offerCard.setPadding(dp(18), dp(18), dp(18), dp(18));
-        offerCard.setBackground(createGradientBg(Color.parseColor("#112240"), Color.parseColor("#091326"), dp(20), dp(2), Color.parseColor("#38BDF8")));
-        elevate(offerCard, 8);
-
-        TextView badge = new TextView(this);
-        badge.setText(tr("launch_offer_badge"));
-        badge.setTextColor(Color.parseColor("#020617"));
-        badge.setTextSize(12);
-        badge.setTypeface(null, Typeface.BOLD);
-        badge.setPadding(dp(14), dp(6), dp(14), dp(6));
-        badge.setBackground(createGradientBg(Color.parseColor("#38BDF8"), Color.parseColor("#0EA5E9"), dp(10), 0, 0));
-        offerCard.addView(badge);
-
-        TextView transferTitle = new TextView(this);
-        transferTitle.setText(tr("auto_transfer_title"));
-        transferTitle.setTextColor(Color.parseColor("#34D399"));
-        transferTitle.setTextSize(13.5f);
-        transferTitle.setTypeface(null, Typeface.BOLD);
-        transferTitle.setGravity(Gravity.CENTER);
-        transferTitle.setPadding(0, dp(12), 0, dp(10));
-        offerCard.addView(transferTitle);
-
-        TextView perksTv = new TextView(this);
-        perksTv.setText(tr("pro_perks_list"));
-        perksTv.setTextColor(Color.parseColor("#E2E8F0"));
-        perksTv.setTextSize(13);
-        perksTv.setLineSpacing(dp(4), 1f);
-        offerCard.addView(perksTv);
-
-        container.addView(offerCard, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        // Encadré d'avertissement : ne pas désinstaller la version d'essai avant le 1er lancement d'OptiStock Pro
-        TextView keepInstalledWarn = new TextView(this);
-        keepInstalledWarn.setText(tr("keep_trial_installed_warning"));
-        keepInstalledWarn.setTextColor(Color.parseColor("#FEF3C7"));
-        keepInstalledWarn.setTextSize(12.5f);
-        keepInstalledWarn.setTypeface(null, Typeface.BOLD);
-        keepInstalledWarn.setGravity(Gravity.CENTER);
-        keepInstalledWarn.setPadding(dp(14), dp(12), dp(14), dp(12));
-        keepInstalledWarn.setBackground(createGradientBg(Color.parseColor("#78350F"), Color.parseColor("#451A03"), dp(14), dp(1.5f), Color.parseColor("#F59E0B")));
-        elevate(keepInstalledWarn, 4);
-        LinearLayout.LayoutParams warnLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        warnLp.setMargins(0, dp(14), 0, dp(16));
-        container.addView(keepInstalledWarn, warnLp);
-
-        Button btnGetPro = createStudioButton(
-                tr("get_pro_playstore_btn"),
-                Color.parseColor("#10B981"), Color.parseColor("#059669"), Color.parseColor("#064E3B"), Color.parseColor("#6EE7B7")
-        );
-        btnGetPro.setTextSize(15.5f);
-        btnGetPro.setOnClickListener(v -> redirectToProPlayStore());
-        LinearLayout.LayoutParams unlockLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56));
-        unlockLp.setMargins(0, 0, 0, dp(10));
-        container.addView(btnGetPro, unlockLp);
-
-        Button btnManualBackup = createStudioButton(
-                tr("backup_export_btn"),
-                Color.parseColor("#2563EB"), Color.parseColor("#1D4ED8"), Color.parseColor("#1E3A8A"), Color.parseColor("#93C5FD")
-        );
-        btnManualBackup.setOnClickListener(v -> startBackupExport());
-        container.addView(btnManualBackup, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(46)));
-
-        setContentView(scroll);
-    }
-
     private void loadAppLogoInto(ImageView imgView) {
         int resId = getResources().getIdentifier("splash_logo", "drawable", getPackageName());
         if (resId != 0) {
@@ -618,6 +639,10 @@ public class MainActivity extends AppCompatActivity {
             return loadBitmapFromInternalStorage(customLogoPath);
         }
         return null;
+    }
+
+    private String fmtMoney(double amount) {
+        return String.format(Locale.getDefault(), "%.2f %s", amount, currencySymbol);
     }
 
     private void showSplashScreen() {
@@ -654,19 +679,15 @@ public class MainActivity extends AppCompatActivity {
         setContentView(splashRoot);
 
         ValueAnimator anim = ValueAnimator.ofFloat(0f, 1f);
-        anim.setDuration(3200);
+        anim.setDuration(2800);
         anim.setInterpolator(new LinearInterpolator());
         anim.addUpdateListener(animation -> laserView.setProgress((float) animation.getAnimatedValue()));
         anim.start();
 
         mainHandler.postDelayed(() -> {
-            if (isAccessAllowed()) {
-                buildMainUI();
-                applyThemeAndLang();
-            } else {
-                showPaywallUI();
-            }
-        }, 3350);
+            buildMainUI();
+            applyThemeAndLang();
+        }, 2950);
     }
 
     private class BarcodeLaserView extends View {
@@ -730,15 +751,14 @@ public class MainActivity extends AppCompatActivity {
 
     private String tr(String key) {
         Map<String, String[]> dict = new HashMap<>();
-        dict.put("app_title", new String[]{"OptiStock", "OptiStock", "OptiStock"});
         dict.put("app_sub", new String[]{"GESTION DE STOCK PRO", "PRO INVENTORY SUITE", "GESTIÓN DE STOCK PRO"});
         dict.put("refs", new String[]{"RÉFÉRENCES", "ITEMS", "REFERENCIAS"});
         dict.put("units", new String[]{"TOTAL UNITÉS", "TOTAL UNITS", "UNIDADES TOTALES"});
         dict.put("low_stock", new String[]{"⚠️ STOCK BAS", "⚠️ LOW STOCK", "⚠️ STOCK BAJO"});
         dict.put("btn_in", new String[]{"+ ENTRÉE", "+ STOCK IN", "+ ENTRADA"});
         dict.put("btn_out", new String[]{"- SORTIE", "- STOCK OUT", "- SALIDA"});
-        dict.put("search", new String[]{"🔍 Rechercher un produit, code ou catégorie...", "🔍 Search product, barcode or category...", "🔍 Buscar producto, código o categoría..."});
-        dict.put("empty", new String[]{"Aucun produit dans cette vue.\nAppuyez sur + ENTRÉE en bas ou importez un fichier CSV dans Options.", "No products in this view.\nTap + STOCK IN below or import a CSV in Settings.", "Sin productos en esta vista.\nToque + ENTRADA abajo o importe un CSV en Opciones."});
+        dict.put("search", new String[]{"🔍 Rechercher un produit ou code...", "🔍 Search product or code...", "🔍 Buscar producto o código..."});
+        dict.put("empty", new String[]{"Aucun produit dans cette vue.\nAppuyez sur + ENTRÉE en bas ou importez un CSV dans Options.", "No products in this view.\nTap + STOCK IN below or import a CSV in Settings.", "Sin productos en esta vista.\nToque + ENTRADA abajo o importe un CSV."});
         dict.put("fetching", new String[]{"Recherche du produit sur Internet...", "Searching product online...", "Buscando producto en línea..."});
         dict.put("entry_title", new String[]{"Entrée de stock", "Stock Entry", "Entrada de stock"});
         dict.put("exit_title", new String[]{"Sortie de stock", "Stock Exit", "Salida de stock"});
@@ -751,6 +771,7 @@ public class MainActivity extends AppCompatActivity {
         dict.put("save", new String[]{"VALIDER", "SAVE", "GUARDAR"});
         dict.put("action_exit", new String[]{"🔴 SORTIE", "🔴 STOCK OUT", "🔴 SALIDA"});
         dict.put("action_entry", new String[]{"🟢 + ENTRÉE", "🟢 + STOCK IN", "🟢 + ENTRADA"});
+        dict.put("transfer_btn", new String[]{"🔄 Transférer", "🔄 Transfer", "🔄 Transferir"});
         dict.put("cancel", new String[]{"Fermer", "Close", "Cerrar"});
         dict.put("delete", new String[]{"🗑️ Supprimer", "🗑️ Delete", "🗑️ Eliminar"});
         dict.put("manual_code", new String[]{"Saisie manuelle du code", "Manual Barcode", "Código manual"});
@@ -764,19 +785,18 @@ public class MainActivity extends AppCompatActivity {
         dict.put("uncategorized", new String[]{"Général", "General", "General"});
         dict.put("new_cat_opt", new String[]{"➕ Créer une nouvelle catégorie...", "➕ Create new category...", "➕ Crear nueva categoría..."});
         dict.put("new_cat_hint", new String[]{"Nom de la nouvelle catégorie", "New category name", "Nombre de la nueva categoría"});
-        dict.put("new_stock_opt", new String[]{"➕ Créer un nouveau stock...", "➕ Create new stock...", "➕ Crear nuevo stock..."});
-        dict.put("del_stock_opt", new String[]{"🗑️ Supprimer le stock actuel", "🗑️ Delete current stock", "🗑️ Eliminar stock actual"});
         dict.put("new_stock_title", new String[]{"Nouveau Stock", "New Stock", "Nuevo Stock"});
         dict.put("new_stock_hint", new String[]{"Ex: Réserve B, Camion...", "Ex: Warehouse B...", "Ej: Almacén B..."});
         dict.put("options_title", new String[]{"⚙️ Options", "⚙️ Settings", "⚙️ Opciones"});
         dict.put("opt_lang", new String[]{"Langue de l'application :", "App Language:", "Idioma de la aplicación:"});
+        dict.put("opt_currency", new String[]{"Devise (Prix, Tickets & PDF) :", "Currency (Prices, Receipts & PDF):", "Moneda (Precios, Tickets y PDF):"});
         dict.put("lang_sys", new String[]{"📱 Langue du téléphone", "📱 Phone Language", "📱 Idioma del teléfono"});
         dict.put("opt_dark", new String[]{"Mode sombre", "Dark mode", "Modo oscuro"});
         dict.put("opt_scanner", new String[]{"📷 Activer le scanner de code-barres", "📷 Enable barcode scanner", "📷 Activar escáner de código de barras"});
         dict.put("opt_prices", new String[]{"💶 Activer la gestion des prix & Ticket", "💶 Enable prices & Receipt", "💶 Activar precios y Ticket"});
         dict.put("opt_low_thresh", new String[]{"Seuil d'alerte stock bas (unités) :", "Low stock alert threshold (units):", "Umbral de alerta stock bajo (unidades):"});
         dict.put("exit_total_live", new String[]{"Total de cette sortie : ", "Total for this exit: ", "Total de esta salida: "});
-        dict.put("exit_banner", new String[]{"🧾 Ticket (%1$d art.) : %2$.2f", "🧾 Receipt (%1$d it.) : %2$.2f", "🧾 Ticket (%1$d art.) : %2$.2f"});
+        dict.put("exit_banner", new String[]{"🧾 Ticket (%1$d art.) : %2$s", "🧾 Receipt (%1$d it.) : %2$s", "🧾 Ticket (%1$d art.) : %2$s"});
         dict.put("btn_receipt_view", new String[]{"📧 Ticket / PDF", "📧 Receipt / PDF", "📧 Ticket / PDF"});
         dict.put("receipt_title", new String[]{"🧾 Ticket de Caisse", "🧾 Sales Receipt", "🧾 Ticket de Caja"});
         dict.put("discount_label", new String[]{"Remise :", "Discount:", "Descuento:"});
@@ -791,7 +811,7 @@ public class MainActivity extends AppCompatActivity {
         dict.put("opt_smtp_port", new String[]{"Port SMTP * :", "SMTP Port *:", "Puerto SMTP *:"});
         dict.put("opt_sender_email", new String[]{"Mon adresse e-mail liée (Expéditeur) * :", "My linked email address (Sender) *:", "Mi correo vinculado (Remitente) *:"});
         dict.put("opt_sender_pass", new String[]{"Mot de passe d'application SMTP * :", "SMTP App Password *:", "Contraseña de aplicación SMTP *:"});
-        dict.put("smtp_help_note", new String[]{"* Marche à suivre pour l'envoi automatique Gmail :\n1. Ouvrez votre compte Google (myaccount.google.com) > Sécurité.\n2. Activez la « Validation en deux étapes ».\n3. Recherchez « Mots de passe des applications » et créez une clé nommée OptiStock.\n4. Copiez le code à 16 lettres généré dans le champ Mot de passe ci-dessous (Serveur : smtp.gmail.com | Port : 587).\n💡 Astuce : si vous laissez le mot de passe vide, l'application ouvrira simplement votre application Mail habituelle pré-remplie.", "* How to configure Gmail automatic sending:\n1. Go to Google Account > Security.\n2. Enable 2-Step Verification.\n3. Open 'App passwords' and generate a 16-character key.\n4. Paste it below (smtp.gmail.com / Port 587).", "* Pasos para configurar envío directo Gmail:\n1. Cuenta de Google > Seguridad.\n2. Active Verificación en 2 pasos.\n3. Cree una 'Contraseña de aplicación' de 16 letras y péguela abajo."});
+        dict.put("smtp_help_note", new String[]{"* Marche à suivre pour l'envoi automatique Gmail :\n1. Ouvrez votre compte Google (myaccount.google.com) > Sécurité.\n2. Activez la « Validation en deux étapes ».\n3. Recherchez « Mots de passe des applications » et créez une clé nommée OptiStock.\n4. Copiez le code à 16 lettres ci-dessous (smtp.gmail.com | Port : 587).\n💡 Astuce : laissez le mot de passe vide pour ouvrir votre appli Mail habituelle.", "* Gmail automatic sending:\n1. Google Account > Security > 2-Step Verification.\n2. Create a 16-letter App Password and paste it below (smtp.gmail.com / 587).", "* Envío directo Gmail:\n1. Cuenta Google > Seguridad > Verificación en 2 pasos.\n2. Cree una contraseña de aplicación de 16 letras."});
         dict.put("email_sent_ok", new String[]{"✅ Ticket envoyé automatiquement au client !", "✅ Receipt automatically sent to customer!", "✅ ¡Ticket enviado automáticamente al cliente!"});
         dict.put("email_invalid", new String[]{"Veuillez saisir une adresse e-mail client valide.", "Please enter a valid customer email.", "Ingrese un correo electrónico válido."});
         dict.put("saved_clients_label", new String[]{"👥 Registre clients (touchez pour sélectionner) :", "👥 Customer registry (tap to select):", "👥 Registro de clientes (toque para elegir):"});
@@ -809,15 +829,18 @@ public class MainActivity extends AppCompatActivity {
         dict.put("history_csv_btn", new String[]{"📊 Exporter CSV", "📊 Export CSV", "📊 Exportar CSV"});
         dict.put("history_clear_btn", new String[]{"🗑️ Effacer", "🗑️ Clear", "🗑️ Borrar"});
         dict.put("csv_ok", new String[]{"✅ Fichier CSV enregistré avec succès !", "✅ CSV file saved successfully!", "✅ ¡Archivo CSV guardado con éxito!"});
-        dict.put("trial_banner_fmt", new String[]{"🎁 Essai gratuit (%1$d j)  •  Cliquez ici pour la version Pro", "🎁 Free trial (%1$d d)  •  Click here for Pro version", "🎁 Prueba gratis (%1$d d)  •  Clic aquí para versión Pro"});
+        dict.put("free_banner_fmt", new String[]{"🎁 Version Gratuite (%1$d/%2$d produits)  •  Passer en Pro", "🎁 Free Version (%1$d/%2$d items)  •  Upgrade to Pro", "🎁 Versión Gratis (%1$d/%2$d prod.)  •  Pasar a Pro"});
         dict.put("pro_version_badge", new String[]{"⭐ Version Pro", "⭐ Pro Version", "⭐ Versión Pro"});
-        dict.put("trial_expired_title", new String[]{"Période d'essai de 14 jours terminée", "14-Day Free Trial Ended", "Periodo de prueba de 14 días finalizado"});
-        dict.put("trial_expired_sub", new String[]{"Téléchargez OptiStock Pro sur le Play Store pour continuer à utiliser l'application sans aucune limite.", "Download OptiStock Pro on the Play Store to continue using the app without any limits.", "Descargue OptiStock Pro en Play Store para seguir usando la aplicación sin límites."});
-        dict.put("launch_offer_badge", new String[]{"🚀 PASSER À OPTISTOCK PRO", "🚀 UPGRADE TO OPTISTOCK PRO", "🚀 PASAR A OPTISTOCK PRO"});
-        dict.put("auto_transfer_title", new String[]{"🔄 Transfert 100 % automatique de toutes vos données, photos et réglages dès l'ouverture d'OptiStock Pro", "🔄 100% automatic transfer of all your data, photos and settings upon opening OptiStock Pro", "🔄 Transferencia 100% automática de todos sus datos, fotos y ajustes al abrir OptiStock Pro"});
-        dict.put("keep_trial_installed_warning", new String[]{"⚠️ IMPORTANT : Ne désinstallez pas cette version d'essai avant d'avoir ouvert OptiStock Pro une première fois, afin que tous vos stocks, photos et réglages soient transférés automatiquement.", "⚠️ IMPORTANT: Keep this trial version installed until you open OptiStock Pro for the first time, so all your stocks, photos and settings are transferred automatically.", "⚠️ IMPORTANTE: No desinstale esta versión de prueba antes de abrir OptiStock Pro por primera vez, para que sus stocks, fotos y ajustes se transfieran automáticamente."});
-        dict.put("pro_perks_list", new String[]{"✓ Conservation intégrale de vos stocks & produits\n✓ Conservation de votre logo, nom & tickets\n✓ Multi-stocks & catégories illimités\n✓ Scan code-barres + saisie rapide sans scan\n✓ Export PDF, CSV & envoi e-mail automatique", "✓ Full preservation of your stocks & products\n✓ Keeps your custom logo, name & receipts\n✓ Unlimited multi-stocks & categories\n✓ Barcode scanner + fast manual mode\n✓ PDF, CSV exports & automatic email dispatch", "✓ Conservación total de sus stocks y productos\n✓ Conserva su logo, nombre y tickets\n✓ Multi-stocks y categorías ilimitados\n✓ Escáner + modo manual rápido"});
-        dict.put("get_pro_playstore_btn", new String[]{"📲 Obtenir OptiStock Pro sur Google Play", "📲 Get OptiStock Pro on Google Play", "📲 Obtener OptiStock Pro en Google Play"});
+        dict.put("pro_offer_badge", new String[]{"🚀 LICENCE À VIE OPTISTOCK PRO", "🚀 OPTISTOCK PRO LIFETIME LICENSE", "🚀 LICENCIA DE POR VIDA OPTISTOCK PRO"});
+        dict.put("one_time_label", new String[]{"Achat unique • Aucun abonnement", "One-time purchase • No subscription", "Compra única • Sin suscripción"});
+        dict.put("pro_perks_list", new String[]{"✓ Produits & références illimités\n✓ Multi-stocks illimités + Transfert rapide entre stocks\n✓ Import catalogue CSV / Excel illimité\n✓ Tickets de caisse PDF, Remises & Envoi e-mail\n✓ 100 % Hors-ligne & Mises à jour incluses", "✓ Unlimited products & SKUs\n✓ Unlimited multi-stocks + Fast stock transfer\n✓ Unlimited CSV / Excel catalog import\n✓ PDF receipts, Discounts & Email dispatch\n✓ 100% Offline & Updates included", "✓ Productos ilimitados\n✓ Multi-stocks ilimitados + Transferencia rápida\n✓ Importación CSV / Excel ilimitada\n✓ Tickets PDF, Descuentos y Envío email"});
+        dict.put("unlock_pro_short", new String[]{"Débloquer à vie", "Unlock Lifetime", "Desbloquear de por vida"});
+        dict.put("restore_btn", new String[]{"🔄 Restaurer", "🔄 Restore", "🔄 Restaurar"});
+        dict.put("checking_purchases", new String[]{"Vérification des achats Google Play...", "Checking Google Play purchases...", "Verificando compras de Google Play..."});
+        dict.put("pro_unlocked_toast", new String[]{"⭐ Merci ! OptiStock Pro est débloqué à vie.", "⭐ Thank you! OptiStock Pro is unlocked for life.", "⭐ ¡Gracias! OptiStock Pro desbloqueado de por vida."});
+        dict.put("billing_pending_msg", new String[]{"Connexion à Google Play en cours. Assurez-vous que l'application est installée via Google Play.", "Connecting to Google Play...", "Conectando a Google Play..."});
+        dict.put("limit_prod_msg", new String[]{"Limite de la version gratuite atteinte (15 produits).\nDébloquez OptiStock Pro pour gérer un nombre illimité d'articles !", "Free version limit reached (15 products).\nUnlock OptiStock Pro for unlimited items!", "Límite de la versión gratuita alcanzado (15 productos).\n¡Desbloquea OptiStock Pro!"});
+        dict.put("limit_stock_msg", new String[]{"Le multi-stocks et les transferts entre stocks sont réservés à OptiStock Pro.", "Multi-stocks and stock transfers require OptiStock Pro.", "Multi-stocks y transferencias requieren OptiStock Pro."});
 
         String eff = langPref.equals("SYS") ? Locale.getDefault().getLanguage().toLowerCase() : langPref;
         int idx = eff.startsWith("en") ? 1 : (eff.startsWith("es") ? 2 : 0);
@@ -831,19 +854,28 @@ public class MainActivity extends AppCompatActivity {
         rootLayout.setOrientation(LinearLayout.VERTICAL);
         rootLayout.setPadding(dp(12), dp(10), dp(12), dp(10));
 
-        // 0. ENCADRÉ SUPÉRIEUR : ESSAI GRATUIT (14 JOURS SANS PRIX) OU VERSION PRO
-        trialBannerText = new TextView(this);
-        trialBannerText.setTextSize(12);
-        trialBannerText.setTypeface(null, Typeface.BOLD);
-        trialBannerText.setGravity(Gravity.CENTER);
-        trialBannerText.setPadding(dp(12), dp(7), dp(12), dp(7));
-        trialBannerText.setOnClickListener(v -> redirectToProPlayStore());
-        elevate(trialBannerText, 4);
+        // 0. BANDEAU STATUT (GRATUIT X/15 OU VERSION PRO)
+        proBannerText = new TextView(this);
+        proBannerText.setTextSize(12);
+        proBannerText.setTypeface(null, Typeface.BOLD);
+        proBannerText.setGravity(Gravity.CENTER);
+        proBannerText.setPadding(dp(12), dp(7), dp(12), dp(7));
+        proBannerText.setOnClickListener(v -> showUpgradeProDialog(null));
+        if (BuildConfig.DEBUG) {
+            proBannerText.setOnLongClickListener(v -> {
+                boolean cur = prefs.getBoolean("debugProBypass", false);
+                prefs.edit().putBoolean("debugProBypass", !cur).apply();
+                Toast.makeText(this, !cur ? "🔧 DEBUG : Mode Pro ACTIVÉ" : "🔧 DEBUG : Mode Gratuit (15 prod.)", Toast.LENGTH_SHORT).show();
+                applyThemeAndLang();
+                return true;
+            });
+        }
+        elevate(proBannerText, 4);
         LinearLayout.LayoutParams trialLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         trialLp.setMargins(0, 0, 0, dp(8));
-        rootLayout.addView(trialBannerText, trialLp);
+        rootLayout.addView(proBannerText, trialLp);
 
-        // 1. CARTE D'EN-TÊTE (LOGO DE L'UTILISATEUR + NOM DE L'ENTREPRISE SI RENSEIGNÉS)
+        // 1. CARTE D'EN-TÊTE
         headerCard = new LinearLayout(this);
         headerCard.setOrientation(LinearLayout.VERTICAL);
         headerCard.setPadding(dp(12), dp(10), dp(12), dp(12));
@@ -880,7 +912,7 @@ public class MainActivity extends AppCompatActivity {
         topBrandRow.addView(titleCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         headerCard.addView(topBrandRow);
 
-        // 2. BARRE D'OUTILS ALIGNÉE SOUS LE LOGO AVEC BOUTONS 3D COLORÉS
+        // 2. BARRE D'OUTILS 3D COLORÉE
         actionRowLayout = new LinearLayout(this);
         actionRowLayout.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams actRowLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -919,7 +951,7 @@ public class MainActivity extends AppCompatActivity {
         headerCard.addView(actionRowLayout, actRowLp);
         rootLayout.addView(headerCard, hCardLp);
 
-        // 3. BOUTONS DE SÉLECTION DE STOCK ET CATÉGORIE EN 3D
+        // 3. SÉLECTEURS STOCK & CATÉGORIE
         subHeaderLayout = new LinearLayout(this);
         subHeaderLayout.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -953,7 +985,7 @@ public class MainActivity extends AppCompatActivity {
         LinearLayout statsRow = new LinearLayout(this);
         statsRow.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams statsRowLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        statsRowLp.setMargins(0, 0, 0, dp(8));
+        statsRowLp.setMargins(0, 0, 0, dp(6));
 
         statsRefsCard = new LinearLayout(this);
         statsRefsCard.setOrientation(LinearLayout.VERTICAL);
@@ -1012,7 +1044,23 @@ public class MainActivity extends AppCompatActivity {
 
         rootLayout.addView(statsRow, statsRowLp);
 
-        // 5. BARRE DE RECHERCHE
+        // 4b. VALEUR TOTALE DU STOCK (visible si le mode Prix est activé)
+        stockValueBanner = new TextView(this);
+        stockValueBanner.setTextSize(12);
+        stockValueBanner.setTypeface(null, Typeface.BOLD);
+        stockValueBanner.setGravity(Gravity.CENTER);
+        stockValueBanner.setPadding(dp(10), dp(5), dp(10), dp(5));
+        LinearLayout.LayoutParams svLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        svLp.setMargins(0, 0, 0, dp(6));
+        rootLayout.addView(stockValueBanner, svLp);
+
+        // 5. BARRE DE RECHERCHE + BOUTON DE TRI RAPIDE
+        LinearLayout searchRow = new LinearLayout(this);
+        searchRow.setOrientation(LinearLayout.HORIZONTAL);
+        searchRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams searchRowLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        searchRowLp.setMargins(0, 0, 0, dp(8));
+
         searchInput = new EditText(this);
         searchInput.setSingleLine(true);
         searchInput.setTextSize(14);
@@ -1026,9 +1074,24 @@ public class MainActivity extends AppCompatActivity {
             }
             @Override public void afterTextChanged(Editable s) {}
         });
-        LinearLayout.LayoutParams searchParams = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        searchParams.setMargins(0, 0, 0, dp(8));
-        rootLayout.addView(searchInput, searchParams);
+        searchRow.addView(searchInput, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        btnSort = createStudioButton("⇅", Color.parseColor("#3B82F6"), Color.parseColor("#1D4ED8"), Color.parseColor("#1E3A8A"), Color.parseColor("#93C5FD"));
+        btnSort.setTextSize(12);
+        btnSort.setPadding(dp(8), dp(2), dp(8), dp(6));
+        btnSort.setOnClickListener(v -> {
+            sortMode = (sortMode + 1) % 3;
+            prefs.edit().putInt("sortMode", sortMode).apply();
+            String label = sortMode == 0 ? "🕒 Tri : Plus récents" : (sortMode == 1 ? "🔤 Tri : Nom (A-Z)" : "⚠️ Tri : Stock croissant");
+            Toast.makeText(this, label, Toast.LENGTH_SHORT).show();
+            updateSortButtonLabel();
+            filterList();
+        });
+        LinearLayout.LayoutParams sortLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(42));
+        sortLp.setMargins(dp(6), 0, 0, 0);
+        searchRow.addView(btnSort, sortLp);
+
+        rootLayout.addView(searchRow, searchRowLp);
 
         // 6. ZONE CENTRALE
         emptyContainer = new LinearLayout(this);
@@ -1093,7 +1156,7 @@ public class MainActivity extends AppCompatActivity {
         exitTotalBanner.addView(btnResetTotal, new LinearLayout.LayoutParams(dp(38), dp(36)));
         rootLayout.addView(exitTotalBanner, bannerLp);
 
-        // 8. BARRE DU BAS : + ENTRÉE & - SORTIE PLEINE LARGEUR SOUS LE POUCE
+        // 8. BARRE DU BAS : + ENTRÉE & - SORTIE
         bottomBarLayout = new LinearLayout(this);
         bottomBarLayout.setOrientation(LinearLayout.HORIZONTAL);
         bottomBarLayout.setGravity(Gravity.CENTER_VERTICAL);
@@ -1116,6 +1179,11 @@ public class MainActivity extends AppCompatActivity {
 
         rootLayout.addView(bottomBarLayout, actParams);
         setContentView(rootLayout);
+    }
+
+    private void updateSortButtonLabel() {
+        if (btnSort == null) return;
+        btnSort.setText(sortMode == 0 ? "🕒" : (sortMode == 1 ? "A-Z" : "↑Qté"));
     }
 
     private void applyThemeAndLang() {
@@ -1148,15 +1216,14 @@ public class MainActivity extends AppCompatActivity {
             subtitleText.setTextColor(cyanHighlight);
         }
 
-        trialBannerText.setVisibility(View.VISIBLE);
         if (isProUnlocked()) {
-            trialBannerText.setText(tr("pro_version_badge"));
-            trialBannerText.setTextColor(Color.WHITE);
-            trialBannerText.setBackground(create3DButtonBg(Color.parseColor("#10B981"), Color.parseColor("#059669"), Color.parseColor("#064E3B"), Color.parseColor("#6EE7B7"), dp(10)));
+            proBannerText.setText(tr("pro_version_badge"));
+            proBannerText.setTextColor(Color.WHITE);
+            proBannerText.setBackground(create3DButtonBg(Color.parseColor("#10B981"), Color.parseColor("#059669"), Color.parseColor("#064E3B"), Color.parseColor("#6EE7B7"), dp(10)));
         } else {
-            trialBannerText.setText(String.format(Locale.getDefault(), tr("trial_banner_fmt"), getRemainingTrialDays()));
-            trialBannerText.setTextColor(Color.WHITE);
-            trialBannerText.setBackground(create3DButtonBg(Color.parseColor("#0284C7"), Color.parseColor("#0369A1"), Color.parseColor("#0C4A6E"), Color.parseColor("#7DD3FC"), dp(10)));
+            proBannerText.setText(String.format(Locale.getDefault(), tr("free_banner_fmt"), inventory.size(), FREE_MAX_PRODUCTS));
+            proBannerText.setTextColor(Color.WHITE);
+            proBannerText.setBackground(create3DButtonBg(Color.parseColor("#0284C7"), Color.parseColor("#0369A1"), Color.parseColor("#0C4A6E"), Color.parseColor("#7DD3FC"), dp(10)));
         }
 
         btnHistory.setText(tr("hist_btn"));
@@ -1199,6 +1266,11 @@ public class MainActivity extends AppCompatActivity {
         statsLowLabel.setTextColor(Color.WHITE);
         statsLowLabel.setText(tr("low_stock"));
 
+        stockValueBanner.setTextColor(Color.parseColor("#34D399"));
+        stockValueBanner.setBackground(createRoundedBg(isDarkMode ? Color.parseColor("#091326") : Color.parseColor("#E0F2FE"), dp(10), dp(1), Color.parseColor("#059669")));
+
+        updateSortButtonLabel();
+
         btnEntry.setText(tr("btn_in"));
         btnExit.setText(tr("btn_out"));
         btnOpenReceipt.setText(tr("btn_receipt_view"));
@@ -1215,7 +1287,7 @@ public class MainActivity extends AppCompatActivity {
         filterList();
     }
 
-    // ==================== MENUS STOCK & CATÉGORIES STYLE HISTORIQUE ====================
+    // ==================== MENUS STOCK & CATÉGORIES ====================
 
     private void showStockSelectorDialog() {
         ScrollView scroll = new ScrollView(this);
@@ -1282,7 +1354,13 @@ public class MainActivity extends AppCompatActivity {
                 "🏢 Choisir un Stock",
                 scroll,
                 "➕ Nouveau",
-                this::showCreateStockDialog,
+                () -> {
+                    if (!isProUnlocked() && stocksList.size() >= FREE_MAX_STOCKS) {
+                        showUpgradeProDialog(tr("limit_stock_msg"));
+                    } else {
+                        showCreateStockDialog();
+                    }
+                },
                 stocksList.size() > 1 ? "🗑️ Suppr. actuel" : null,
                 stocksList.size() > 1 ? this::deleteCurrentStock : null,
                 tr("cancel")
@@ -1361,6 +1439,90 @@ public class MainActivity extends AppCompatActivity {
                 tr("cancel")
         );
         holder[0].show();
+    }
+
+    // ==================== TRANSFERT RAPIDE ENTRE STOCKS ====================
+
+    private void showTransferStockDialog(Product sourceProduct) {
+        if (!isProUnlocked()) {
+            showUpgradeProDialog(tr("limit_stock_msg"));
+            return;
+        }
+        List<String> targetStocks = new ArrayList<>();
+        for (String st : stocksList) {
+            if (!st.equals(sourceProduct.stockName)) targetStocks.add(st);
+        }
+        if (targetStocks.isEmpty()) {
+            Toast.makeText(this, "Créez d'abord un second stock pour effectuer un transfert.", Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (sourceProduct.quantity <= 0) {
+            Toast.makeText(this, "Stock insuffisant pour transférer.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+
+        TextView infoTv = new TextView(this);
+        infoTv.setText("📦 " + sourceProduct.name + "\nDisponible dans « " + sourceProduct.stockName + " » : " + sourceProduct.quantity);
+        infoTv.setTextColor(Color.parseColor("#CBD5E1"));
+        infoTv.setTextSize(13);
+        box.addView(infoTv);
+
+        box.addView(createSectionLabel("🎯 Stock de destination :"));
+        Spinner destSpinner = new Spinner(this);
+        destSpinner.setAdapter(createStyledSpinnerAdapter(targetStocks));
+        destSpinner.setBackground(createRoundedBg(Color.parseColor("#091326"), dp(12), dp(1.5f), Color.parseColor("#2563EB")));
+        box.addView(destSpinner);
+
+        box.addView(createSectionLabel("Quantité à transférer :"));
+        EditText qtyInput = createStyledInput("1", "1");
+        qtyInput.setInputType(InputType.TYPE_CLASS_NUMBER);
+        qtyInput.setGravity(Gravity.CENTER);
+        qtyInput.setTextSize(18);
+        box.addView(qtyInput);
+
+        createStudioDialog(
+                "🔄 Transférer vers un autre stock",
+                box,
+                "🔄 TRANSFÉRER",
+                () -> {
+                    int qty = 1;
+                    try { qty = Integer.parseInt(qtyInput.getText().toString().trim()); } catch (Exception ignored) {}
+                    qty = Math.max(1, Math.min(sourceProduct.quantity, qty));
+                    String destStock = targetStocks.get(destSpinner.getSelectedItemPosition());
+
+                    sourceProduct.quantity -= qty;
+                    recordMovement("OUT", sourceProduct.barcode, sourceProduct.name + " (→ " + destStock + ")", sourceProduct.category, qty, sourceProduct.stockName, sourceProduct.price);
+
+                    Product destProd = null;
+                    for (Product p : inventory) {
+                        if (destStock.equals(p.stockName) && p.barcode.equalsIgnoreCase(sourceProduct.barcode)) {
+                            destProd = p;
+                            break;
+                        }
+                    }
+                    if (destProd != null) {
+                        destProd.quantity += qty;
+                    } else {
+                        Product copy = new Product();
+                        copy.barcode = sourceProduct.barcode;
+                        copy.name = sourceProduct.name;
+                        copy.imagePath = sourceProduct.imagePath;
+                        copy.category = sourceProduct.category;
+                        copy.price = sourceProduct.price;
+                        copy.stockName = destStock;
+                        copy.quantity = qty;
+                        inventory.add(0, copy);
+                    }
+                    recordMovement("IN", sourceProduct.barcode, sourceProduct.name + " (← " + sourceProduct.stockName + ")", sourceProduct.category, qty, destStock, sourceProduct.price);
+                    saveData();
+                    applyThemeAndLang();
+                    Toast.makeText(this, "✅ " + qty + " unité(s) transférée(s) vers " + destStock, Toast.LENGTH_LONG).show();
+                },
+                null, null, tr("cancel")
+        ).show();
     }
 
     // ==================== MENU D'EXPORTATION ====================
@@ -1593,7 +1755,7 @@ public class MainActivity extends AppCompatActivity {
                 canvas.drawText(p.stockName.length() > 14 ? p.stockName.substring(0, 12) + ".." : p.stockName, 250, y + 10, paint);
                 canvas.drawText(pCat.length() > 14 ? pCat.substring(0, 12) + ".." : pCat, 350, y + 10, paint);
                 if (usePrices) {
-                    canvas.drawText(String.format(Locale.getDefault(), "%.2f", p.price), 455, y + 10, paint);
+                    canvas.drawText(fmtMoney(p.price), 455, y + 10, paint);
                     totalStockValue += p.price * p.quantity;
                 }
                 totalUnits += p.quantity;
@@ -1606,7 +1768,7 @@ public class MainActivity extends AppCompatActivity {
             y += 14;
             paint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
             String summary = "Total unités : " + totalUnits;
-            if (usePrices) summary += String.format(Locale.getDefault(), "   |   Valeur totale : %.2f", totalStockValue);
+            if (usePrices) summary += "   |   Valeur totale : " + fmtMoney(totalStockValue);
             canvas.drawText(summary, 40, y, paint);
 
             pdf.finishPage(page);
@@ -1671,7 +1833,7 @@ public class MainActivity extends AppCompatActivity {
                 canvas.drawText(mCat.length() > 14 ? mCat.substring(0, 12) + ".." : mCat, 390, y, paint);
                 canvas.drawText("-" + m.quantity, 475, y, paint);
                 double lineVal = m.quantity * m.unitPrice;
-                canvas.drawText(String.format(Locale.getDefault(), "%.2f", lineVal), 515, y, paint);
+                canvas.drawText(fmtMoney(lineVal), 515, y, paint);
 
                 totalOutUnits += m.quantity;
                 totalOutVal += lineVal;
@@ -1680,7 +1842,7 @@ public class MainActivity extends AppCompatActivity {
 
             y += 14;
             paint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
-            canvas.drawText(String.format(Locale.getDefault(), "Nombre d'articles : %d   |   Montant total des sorties : %.2f", totalOutUnits, totalOutVal), 40, y, paint);
+            canvas.drawText("Nombre d'articles : " + totalOutUnits + "   |   Montant total : " + fmtMoney(totalOutVal), 40, y, paint);
 
             pdf.finishPage(page);
             OutputStream os = getContentResolver().openOutputStream(uri);
@@ -1714,13 +1876,10 @@ public class MainActivity extends AppCompatActivity {
 
             List<SavedReceipt> listToExport = new ArrayList<>();
             if (!currentReceipt.isEmpty()) {
-                SavedReceipt live = createSavedReceiptObject(0.0, true);
-                listToExport.add(live);
+                listToExport.add(createSavedReceiptObject(0.0, true));
             }
             for (SavedReceipt sr : savedReceiptsHistory) {
-                if (sr.timestamp >= cutoffMs) {
-                    listToExport.add(sr);
-                }
+                if (sr.timestamp >= cutoffMs) listToExport.add(sr);
             }
 
             PdfDocument pdf = new PdfDocument();
@@ -1785,11 +1944,11 @@ public class MainActivity extends AppCompatActivity {
                             y = 50;
                         }
                         canvas.drawText("• " + ri.name, 55, y, paint);
-                        canvas.drawText(String.format(Locale.getDefault(), "%d x %.2f = %.2f", ri.quantity, ri.unitPrice, ri.quantity * ri.unitPrice), 360, y, paint);
+                        canvas.drawText(ri.quantity + " x " + fmtMoney(ri.unitPrice) + " = " + fmtMoney(ri.quantity * ri.unitPrice), 350, y, paint);
                         y += 15;
                     }
                     paint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
-                    canvas.drawText(String.format(Locale.getDefault(), "Total Ticket : %.2f", sr.totalAmount), 360, y, paint);
+                    canvas.drawText("Total Ticket : " + fmtMoney(sr.totalAmount), 350, y, paint);
                     grandPeriodTotal += sr.totalAmount;
                     y += 12;
                     canvas.drawLine(40, y, 555, y, linePaint);
@@ -1799,7 +1958,7 @@ public class MainActivity extends AppCompatActivity {
                 y += 10;
                 paint.setTextSize(13f);
                 paint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
-                canvas.drawText(String.format(Locale.getDefault(), "TOTAL DES TICKETS (%d) : %.2f", listToExport.size(), grandPeriodTotal), 40, y, paint);
+                canvas.drawText("TOTAL DES TICKETS (" + listToExport.size() + ") : " + fmtMoney(grandPeriodTotal), 40, y, paint);
             }
 
             pdf.finishPage(page);
@@ -1854,16 +2013,29 @@ public class MainActivity extends AppCompatActivity {
 
     private void updateStats() {
         int totalRefs = 0, totalUnits = 0, lowCount = 0;
+        double totalStockVal = 0.0;
         for (Product p : inventory) {
             if (currentStock.equals(p.stockName)) {
                 totalRefs++;
                 totalUnits += p.quantity;
+                totalStockVal += p.quantity * p.price;
                 if (p.quantity <= lowStockThreshold) lowCount++;
             }
         }
         statsRefsValue.setText(String.valueOf(totalRefs));
         statsUnitsValue.setText(String.valueOf(totalUnits));
         statsLowValue.setText(String.valueOf(lowCount));
+
+        if (usePrices) {
+            stockValueBanner.setVisibility(View.VISIBLE);
+            stockValueBanner.setText("💰 Valeur du stock (« " + currentStock + " ») : " + fmtMoney(totalStockVal));
+        } else {
+            stockValueBanner.setVisibility(View.GONE);
+        }
+
+        if (!isProUnlocked() && proBannerText != null) {
+            proBannerText.setText(String.format(Locale.getDefault(), tr("free_banner_fmt"), inventory.size(), FREE_MAX_PRODUCTS));
+        }
 
         emptyContainer.setVisibility(filteredInventory.isEmpty() ? View.VISIBLE : View.GONE);
         listView.setVisibility(filteredInventory.isEmpty() ? View.GONE : View.VISIBLE);
@@ -1878,7 +2050,7 @@ public class MainActivity extends AppCompatActivity {
 
         if (usePrices && (!currentReceipt.isEmpty() || sessionExitTotal > 0)) {
             exitTotalBanner.setVisibility(View.VISIBLE);
-            exitTotalText.setText(String.format(Locale.getDefault(), tr("exit_banner"), receiptCount, sessionExitTotal));
+            exitTotalText.setText(String.format(Locale.getDefault(), tr("exit_banner"), receiptCount, fmtMoney(sessionExitTotal)));
         } else {
             exitTotalBanner.setVisibility(View.GONE);
         }
@@ -1938,7 +2110,7 @@ public class MainActivity extends AppCompatActivity {
 
                 String sub = sdf.format(new Date(m.timestamp)) + "  •  🏢 " + m.stockName;
                 if (usePrices && m.unitPrice > 0) {
-                    sub += String.format(Locale.getDefault(), "  •  %.2f", m.quantity * m.unitPrice);
+                    sub += "  •  " + fmtMoney(m.quantity * m.unitPrice);
                 }
                 TextView dTv = new TextView(this);
                 dTv.setText(sub);
@@ -2047,6 +2219,7 @@ public class MainActivity extends AppCompatActivity {
             String line;
             int importedCount = 0;
             boolean firstLine = true;
+            boolean hitLimit = false;
 
             while ((line = reader.readLine()) != null) {
                 line = line.replace("\uFEFF", "").trim();
@@ -2094,6 +2267,9 @@ public class MainActivity extends AppCompatActivity {
                 if (code.isEmpty()) code = "CSV-" + (System.currentTimeMillis() % 10000) + "-" + importedCount;
                 if (name.isEmpty()) name = code;
 
+                if (!isProUnlocked() && !stocksList.contains(stock) && stocksList.size() >= FREE_MAX_STOCKS) {
+                    stock = currentStock;
+                }
                 if (!stocksList.contains(stock)) stocksList.add(stock);
                 if (!categoriesList.contains(cat)) categoriesList.add(cat);
 
@@ -2110,7 +2286,12 @@ public class MainActivity extends AppCompatActivity {
                     existing.quantity += Math.max(0, qty);
                     if (price > 0) existing.price = price;
                     existing.category = cat;
+                    importedCount++;
                 } else {
+                    if (!isProUnlocked() && inventory.size() >= FREE_MAX_PRODUCTS) {
+                        hitLimit = true;
+                        break;
+                    }
                     Product np = new Product();
                     np.barcode = code;
                     np.name = name;
@@ -2120,13 +2301,16 @@ public class MainActivity extends AppCompatActivity {
                     np.stockName = stock;
                     np.imagePath = "";
                     inventory.add(0, np);
+                    importedCount++;
                 }
-                importedCount++;
             }
             reader.close();
             saveData();
             applyThemeAndLang();
-            Toast.makeText(this, "✅ " + importedCount + " produit(s) importé(s) avec succès !", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, "✅ " + importedCount + " produit(s) importé(s) !", Toast.LENGTH_LONG).show();
+            if (hitLimit) {
+                showUpgradeProDialog(tr("limit_prod_msg"));
+            }
         } catch (Exception e) {
             Toast.makeText(this, "Erreur import CSV : " + e.getMessage(), Toast.LENGTH_LONG).show();
         }
@@ -2157,8 +2341,8 @@ public class MainActivity extends AppCompatActivity {
             totalQty += item.quantity;
             String pName = item.name != null ? item.name : item.barcode;
             if (pName.length() > 22) pName = pName.substring(0, 20) + "..";
-            sb.append(String.format(Locale.getDefault(), "• %s\n", pName));
-            sb.append(String.format(Locale.getDefault(), "  %d x %.2f  =  %.2f\n", item.quantity, item.unitPrice, lineTotal));
+            sb.append("• ").append(pName).append("\n");
+            sb.append("  ").append(item.quantity).append(" x ").append(fmtMoney(item.unitPrice)).append("  =  ").append(fmtMoney(lineTotal)).append("\n");
         }
 
         double discountAmt = isPercent ? subtotal * (discountVal / 100.0) : discountVal;
@@ -2166,13 +2350,13 @@ public class MainActivity extends AppCompatActivity {
         double finalTotal = subtotal - discountAmt;
 
         sb.append("\n--------------------------------\n");
-        sb.append(String.format(Locale.getDefault(), "NOMBRE D'ARTICLES : %d\n", totalQty));
+        sb.append("NOMBRE D'ARTICLES : ").append(totalQty).append("\n");
         if (discountAmt > 0.001) {
-            sb.append(String.format(Locale.getDefault(), "SOUS-TOTAL        : %.2f\n", subtotal));
+            sb.append("SOUS-TOTAL        : ").append(fmtMoney(subtotal)).append("\n");
             String discTag = isPercent ? String.format(Locale.getDefault(), "REMISE (%.0f%%)     ", discountVal) : "REMISE            ";
-            sb.append(String.format(Locale.getDefault(), "%s: -%.2f\n", discTag, discountAmt));
+            sb.append(discTag).append(": -").append(fmtMoney(discountAmt)).append("\n");
         }
-        sb.append(String.format(Locale.getDefault(), "TOTAL À PAYER     : %.2f\n", finalTotal));
+        sb.append("TOTAL À PAYER     : ").append(fmtMoney(finalTotal)).append("\n");
         sb.append("================================\n");
         sb.append("   Merci de votre confiance !\n");
         return sb.toString();
@@ -2254,7 +2438,7 @@ public class MainActivity extends AppCompatActivity {
 
         btnToggleUnit.setOnClickListener(v -> {
             discIsPct[0] = !discIsPct[0];
-            btnToggleUnit.setText(discIsPct[0] ? "%" : "-");
+            btnToggleUnit.setText(discIsPct[0] ? "%" : currencySymbol);
             refreshTicketPreview.run();
         });
 
@@ -2341,9 +2525,7 @@ public class MainActivity extends AppCompatActivity {
 
         emailInput.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
-            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
-                refreshClientSuggestions.run();
-            }
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) { refreshClientSuggestions.run(); }
             @Override public void afterTextChanged(Editable s) {}
         });
         refreshClientSuggestions.run();
@@ -2446,8 +2628,8 @@ public class MainActivity extends AppCompatActivity {
                 String pName = item.name != null ? item.name : item.barcode;
                 canvas.drawText(pName.length() > 26 ? pName.substring(0, 24) + ".." : pName, 30, y, paint);
                 canvas.drawText(String.valueOf(item.quantity), 235, y, paint);
-                canvas.drawText(String.format(Locale.getDefault(), "%.2f", item.unitPrice), 275, y, paint);
-                canvas.drawText(String.format(Locale.getDefault(), "%.2f", lineTotal), 340, y, paint);
+                canvas.drawText(fmtMoney(item.unitPrice), 270, y, paint);
+                canvas.drawText(fmtMoney(lineTotal), 335, y, paint);
                 y += 20;
             }
 
@@ -2462,13 +2644,13 @@ public class MainActivity extends AppCompatActivity {
 
             paint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.NORMAL));
             if (discountAmt > 0.001) {
-                canvas.drawText(String.format(Locale.getDefault(), "Sous-total : %.2f", subtotal), 240, y, paint);
+                canvas.drawText("Sous-total : " + fmtMoney(subtotal), 230, y, paint);
                 y += 16;
-                canvas.drawText(String.format(Locale.getDefault(), "Remise : -%.2f", discountAmt), 240, y, paint);
+                canvas.drawText("Remise : -" + fmtMoney(discountAmt), 230, y, paint);
                 y += 18;
             }
             paint.setTextSize(13f); paint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
-            canvas.drawText(String.format(Locale.getDefault(), "TOTAL À PAYER : %.2f", finalTotal), 210, y, paint);
+            canvas.drawText("TOTAL À PAYER : " + fmtMoney(finalTotal), 195, y, paint);
 
             y += 28;
             paint.setTextSize(9f); paint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.NORMAL));
@@ -2682,6 +2864,22 @@ public class MainActivity extends AppCompatActivity {
         langSpinner.setSelection(curIdx);
         box.addView(langSpinner);
 
+        // Sélecteur de devise
+        box.addView(createSectionLabel(tr("opt_currency")));
+        Spinner currSpinner = new Spinner(this);
+        List<String> currLabels = new ArrayList<>();
+        currLabels.add("€ (Euro)");
+        currLabels.add("$ (Dollar)");
+        currLabels.add("CHF (Franc Suisse)");
+        currLabels.add("£ (Livre Sterling)");
+        String[] currCodes = {"€", "$", "CHF", "£"};
+        currSpinner.setAdapter(createStyledSpinnerAdapter(currLabels));
+        currSpinner.setBackground(createRoundedBg(Color.parseColor("#091326"), dp(12), dp(1.5f), Color.parseColor("#2563EB")));
+        int curCurrIdx = 0;
+        for (int i = 0; i < currCodes.length; i++) if (currCodes[i].equals(currencySymbol)) curCurrIdx = i;
+        currSpinner.setSelection(curCurrIdx);
+        box.addView(currSpinner);
+
         Switch darkSwitch = new Switch(this);
         darkSwitch.setText(tr("opt_dark"));
         darkSwitch.setTextColor(Color.WHITE);
@@ -2813,6 +3011,7 @@ public class MainActivity extends AppCompatActivity {
                 tr("save"),
                 () -> {
                     langPref = langCodes[langSpinner.getSelectedItemPosition()];
+                    currencySymbol = currCodes[currSpinner.getSelectedItemPosition()];
                     isDarkMode = darkSwitch.isChecked();
                     useScanner = scannerSwitch.isChecked();
                     usePrices = priceSwitch.isChecked();
@@ -2829,6 +3028,7 @@ public class MainActivity extends AppCompatActivity {
                     senderAppPass = passInput.getText().toString().trim();
                     prefs.edit()
                             .putString("langPref", langPref)
+                            .putString("currencySymbol", currencySymbol)
                             .putBoolean("darkMode", isDarkMode)
                             .putBoolean("useScanner", useScanner)
                             .putBoolean("usePrices", usePrices)
@@ -2858,7 +3058,7 @@ public class MainActivity extends AppCompatActivity {
         try {
             saveData();
             JSONObject backup = new JSONObject();
-            backup.put("version", 7);
+            backup.put("version", 8);
             backup.put("exportedAt", System.currentTimeMillis());
             backup.put("inventory_json", prefs.getString("inventory_json", "[]"));
             backup.put("stocks_json", prefs.getString("stocks_json", "[]"));
@@ -2869,6 +3069,7 @@ public class MainActivity extends AppCompatActivity {
             backup.put("currentStock", currentStock);
             backup.put("shopName", shopName);
             backup.put("customLogoPath", customLogoPath);
+            backup.put("currencySymbol", currencySymbol);
             backup.put("smtpHost", smtpHost);
             backup.put("smtpPort", smtpPort);
             backup.put("senderEmail", senderEmail);
@@ -2906,73 +3107,6 @@ public class MainActivity extends AppCompatActivity {
         startActivityForResult(intent, REQ_IMPORT_BACKUP);
     }
 
-    private void applyBackupJsonObject(JSONObject backup) throws Exception {
-        if (backup.has("photos_map")) {
-            JSONObject photosMap = backup.getJSONObject("photos_map");
-            Iterator<String> keys = photosMap.keys();
-            while (keys.hasNext()) {
-                String fileName = keys.next();
-                String b64 = photosMap.optString(fileName, "");
-                if (!b64.isEmpty()) base64ToFile(b64, fileName);
-            }
-        }
-
-        SharedPreferences.Editor ed = prefs.edit();
-        if (backup.has("inventory_json")) ed.putString("inventory_json", backup.getString("inventory_json"));
-        if (backup.has("stocks_json")) ed.putString("stocks_json", backup.getString("stocks_json"));
-        if (backup.has("cats_json")) ed.putString("cats_json", backup.getString("cats_json"));
-        if (backup.has("clients_json")) ed.putString("clients_json", backup.getString("clients_json"));
-        if (backup.has("receipt_json")) ed.putString("receipt_json", backup.getString("receipt_json"));
-        if (backup.has("history_json")) ed.putString("history_json", backup.getString("history_json"));
-        if (backup.has("saved_receipts_json")) ed.putString("saved_receipts_json", backup.getString("saved_receipts_json"));
-        if (backup.has("currentStock")) ed.putString("currentStock", backup.getString("currentStock"));
-        if (backup.has("shopName")) {
-            shopName = backup.getString("shopName");
-            ed.putString("shopName", shopName);
-        }
-        if (backup.has("customLogoPath")) {
-            customLogoPath = backup.getString("customLogoPath");
-            ed.putString("customLogoPath", customLogoPath);
-        }
-        if (backup.has("smtpHost")) {
-            smtpHost = backup.getString("smtpHost");
-            ed.putString("smtpHost", smtpHost);
-        }
-        if (backup.has("smtpPort")) {
-            smtpPort = backup.getString("smtpPort");
-            ed.putString("smtpPort", smtpPort);
-        }
-        if (backup.has("senderEmail")) {
-            senderEmail = backup.getString("senderEmail");
-            ed.putString("senderEmail", senderEmail);
-        }
-        if (backup.has("senderAppPass")) {
-            senderAppPass = backup.getString("senderAppPass");
-            ed.putString("senderAppPass", senderAppPass);
-        }
-        if (backup.has("lowStockThreshold")) {
-            lowStockThreshold = backup.getInt("lowStockThreshold");
-            ed.putInt("lowStockThreshold", lowStockThreshold);
-        }
-        if (backup.has("darkMode")) {
-            isDarkMode = backup.getBoolean("darkMode");
-            ed.putBoolean("darkMode", isDarkMode);
-        }
-        if (backup.has("usePrices")) {
-            usePrices = backup.getBoolean("usePrices");
-            ed.putBoolean("usePrices", usePrices);
-        }
-        if (backup.has("useScanner")) {
-            useScanner = backup.getBoolean("useScanner");
-            ed.putBoolean("useScanner", useScanner);
-        }
-        if (backup.has("langPref")) {
-            langPref = backup.getString("langPref");
-            ed.putString("langPref", langPref);
-        }
-        ed.apply();
-    }
-
     private void restoreBackupFromUri(Uri uri) {
         try {
             InputStream is = getContentResolver().openInputStream(uri);
@@ -2984,7 +3118,33 @@ public class MainActivity extends AppCompatActivity {
             is.close();
 
             JSONObject backup = new JSONObject(baos.toString("UTF-8"));
-            applyBackupJsonObject(backup);
+            if (backup.has("photos_map")) {
+                JSONObject photosMap = backup.getJSONObject("photos_map");
+                Iterator<String> keys = photosMap.keys();
+                while (keys.hasNext()) {
+                    String fileName = keys.next();
+                    String b64 = photosMap.optString(fileName, "");
+                    if (!b64.isEmpty()) base64ToFile(b64, fileName);
+                }
+            }
+
+            SharedPreferences.Editor ed = prefs.edit();
+            if (backup.has("inventory_json")) ed.putString("inventory_json", backup.getString("inventory_json"));
+            if (backup.has("stocks_json")) ed.putString("stocks_json", backup.getString("stocks_json"));
+            if (backup.has("cats_json")) ed.putString("cats_json", backup.getString("cats_json"));
+            if (backup.has("clients_json")) ed.putString("clients_json", backup.getString("clients_json"));
+            if (backup.has("history_json")) ed.putString("history_json", backup.getString("history_json"));
+            if (backup.has("saved_receipts_json")) ed.putString("saved_receipts_json", backup.getString("saved_receipts_json"));
+            if (backup.has("currentStock")) ed.putString("currentStock", backup.getString("currentStock"));
+            if (backup.has("shopName")) { shopName = backup.getString("shopName"); ed.putString("shopName", shopName); }
+            if (backup.has("customLogoPath")) { customLogoPath = backup.getString("customLogoPath"); ed.putString("customLogoPath", customLogoPath); }
+            if (backup.has("currencySymbol")) { currencySymbol = backup.getString("currencySymbol"); ed.putString("currencySymbol", currencySymbol); }
+            if (backup.has("smtpHost")) { smtpHost = backup.getString("smtpHost"); ed.putString("smtpHost", smtpHost); }
+            if (backup.has("smtpPort")) { smtpPort = backup.getString("smtpPort"); ed.putString("smtpPort", smtpPort); }
+            if (backup.has("senderEmail")) { senderEmail = backup.getString("senderEmail"); ed.putString("senderEmail", senderEmail); }
+            if (backup.has("senderAppPass")) { senderAppPass = backup.getString("senderAppPass"); ed.putString("senderAppPass", senderAppPass); }
+            if (backup.has("lowStockThreshold")) { lowStockThreshold = backup.getInt("lowStockThreshold"); ed.putInt("lowStockThreshold", lowStockThreshold); }
+            ed.apply();
 
             bitmapCache.clear();
             loadData();
@@ -2998,10 +3158,13 @@ public class MainActivity extends AppCompatActivity {
     // ==================== SCAN & TRANSACTIONS PRODUITS ====================
 
     private void handleEntryAction() {
-        if (!isAccessAllowed()) { showPaywallUI(); return; }
         if (useScanner) {
             startBarcodeScan(true);
         } else {
+            if (!isProUnlocked() && inventory.size() >= FREE_MAX_PRODUCTS) {
+                showUpgradeProDialog(tr("limit_prod_msg"));
+                return;
+            }
             Product newProd = new Product();
             newProd.barcode = "";
             newProd.name = "";
@@ -3019,7 +3182,6 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void handleExitAction() {
-        if (!isAccessAllowed()) { showPaywallUI(); return; }
         if (useScanner) {
             startBarcodeScan(false);
         } else {
@@ -3068,6 +3230,10 @@ public class MainActivity extends AppCompatActivity {
         } else {
             if (!isEntry) {
                 Toast.makeText(this, tr("not_in_stock"), Toast.LENGTH_LONG).show();
+                return;
+            }
+            if (!isProUnlocked() && inventory.size() >= FREE_MAX_PRODUCTS) {
+                showUpgradeProDialog(tr("limit_prod_msg"));
                 return;
             }
             Product fromOtherStock = findProductAnywhere(barcode);
@@ -3207,24 +3373,35 @@ public class MainActivity extends AppCompatActivity {
         camAndDelRow.setOrientation(LinearLayout.HORIZONTAL);
 
         Button btnCam = createStudioButton(tr("photo_btn"), Color.parseColor("#0EA5E9"), Color.parseColor("#0284C7"), Color.parseColor("#075985"), Color.parseColor("#7DD3FC"));
-        btnCam.setTextSize(11.5f);
+        btnCam.setTextSize(11f);
         btnCam.setOnClickListener(v -> {
             try { startActivityForResult(new Intent(MediaStore.ACTION_IMAGE_CAPTURE), REQ_TAKE_PHOTO); } catch (Exception ignored) {}
         });
-        LinearLayout.LayoutParams camLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38));
+        LinearLayout.LayoutParams camLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36));
         camLp.setMargins(0, 0, dp(6), 0);
         camAndDelRow.addView(btnCam, camLp);
 
         if (!isNew) {
-            Button btnDel = createStudioButton(tr("delete"), Color.parseColor("#EF4444"), Color.parseColor("#B91C1C"), Color.parseColor("#7F1D1D"), Color.parseColor("#FCA5A5"));
-            btnDel.setTextSize(11.5f);
+            Button btnTransfer = createStudioButton(tr("transfer_btn"), Color.parseColor("#6366F1"), Color.parseColor("#4F46E5"), Color.parseColor("#312E81"), Color.parseColor("#A5B4FC"));
+            btnTransfer.setTextSize(11f);
+            btnTransfer.setOnClickListener(v -> {
+                if (dialogHolder[0] != null) dialogHolder[0].dismiss();
+                showTransferStockDialog(product);
+            });
+            LinearLayout.LayoutParams trLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36));
+            trLp.setMargins(0, 0, dp(6), 0);
+            camAndDelRow.addView(btnTransfer, trLp);
+
+            Button btnDel = createStudioButton("🗑️", Color.parseColor("#EF4444"), Color.parseColor("#B91C1C"), Color.parseColor("#7F1D1D"), Color.parseColor("#FCA5A5"));
+            btnDel.setTextSize(11f);
+            btnDel.setPadding(dp(8), dp(2), dp(8), dp(6));
             btnDel.setOnClickListener(v -> {
                 inventory.remove(product);
                 saveData();
                 filterList();
                 if (dialogHolder[0] != null) dialogHolder[0].dismiss();
             });
-            camAndDelRow.addView(btnDel, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38)));
+            camAndDelRow.addView(btnDel, new LinearLayout.LayoutParams(dp(40), dp(36)));
         }
 
         codeAndCam.addView(camAndDelRow);
@@ -3267,7 +3444,7 @@ public class MainActivity extends AppCompatActivity {
         EditText priceInput = createStyledInput("0.00", product.price > 0 ? String.valueOf(product.price) : "");
         priceInput.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
         if (usePrices) {
-            box.addView(createSectionLabel(tr("price_label")));
+            box.addView(createSectionLabel(tr("price_label") + " (" + currencySymbol + ")"));
             box.addView(priceInput);
         }
 
@@ -3302,7 +3479,7 @@ public class MainActivity extends AppCompatActivity {
             int q = 1; double pr = product.price;
             try { q = Integer.parseInt(qtyInput.getText().toString().trim()); } catch (Exception ignored) {}
             try { pr = Double.parseDouble(priceInput.getText().toString().trim().replace(",", ".")); } catch (Exception ignored) {}
-            liveExitTotalTv.setText(tr("exit_total_live") + String.format(Locale.getDefault(), "%.2f", Math.max(0, q) * Math.max(0, pr)));
+            liveExitTotalTv.setText(tr("exit_total_live") + fmtMoney(Math.max(0, q) * Math.max(0, pr)));
         };
 
         LinearLayout quickBtns = new LinearLayout(this);
@@ -3380,6 +3557,10 @@ public class MainActivity extends AppCompatActivity {
                 if (existing != null) {
                     targetProduct = existing;
                 } else {
+                    if (!isProUnlocked() && inventory.size() >= FREE_MAX_PRODUCTS) {
+                        showUpgradeProDialog(tr("limit_prod_msg"));
+                        return;
+                    }
                     targetProduct.barcode = enteredCode;
                     inventory.add(0, targetProduct);
                 }
@@ -3482,7 +3663,7 @@ public class MainActivity extends AppCompatActivity {
             nameTv.setTextColor(textColor);
 
             String meta = "📁 " + (p.category != null ? p.category : tr("uncategorized")) + "  •  🏷️ " + p.barcode;
-            if (usePrices && p.price > 0) meta += String.format(Locale.getDefault(), "\n💶 %.2f / u", p.price);
+            if (usePrices && p.price > 0) meta += "\n💶 " + fmtMoney(p.price) + " / u";
             TextView codeTv = new TextView(MainActivity.this);
             codeTv.setText(meta);
             codeTv.setTextSize(12);
@@ -3527,6 +3708,15 @@ public class MainActivity extends AppCompatActivity {
                     || (p.category != null && p.category.toLowerCase().contains(searchQuery))) {
                 filteredInventory.add(p);
             }
+        }
+        if (sortMode == 1) {
+            Collections.sort(filteredInventory, (a, b) -> {
+                String na = a.name != null ? a.name.toLowerCase() : "";
+                String nb = b.name != null ? b.name.toLowerCase() : "";
+                return na.compareTo(nb);
+            });
+        } else if (sortMode == 2) {
+            Collections.sort(filteredInventory, (a, b) -> Integer.compare(a.quantity, b.quantity));
         }
         if (adapter != null) adapter.notifyDataSetChanged();
         updateStats();

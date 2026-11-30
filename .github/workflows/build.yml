@@ -1,4 +1,4 @@
-name: Android CI - Dual Play Store Release (v1.17)
+name: Android CI - OptiStock v2.0 Play Store
 
 on:
   push:
@@ -22,7 +22,7 @@ jobs:
         java-version: '17'
         distribution: 'temurin'
 
-    - name: Normalize PNG resources & clean duplicate strings for AAPT2 Release
+    - name: Clean duplicate strings & normalize PNG
       run: |
         if [ -f "app/src/main/res/values/strings.xml" ]; then
           sed -i '/name="app_name"/d' app/src/main/res/values/strings.xml
@@ -35,9 +35,8 @@ jobs:
             if os.path.exists(p):
                 im = Image.open(p).convert("RGBA")
                 im.save(p, "PNG")
-                print("splash_logo.png normalized to true RGBA PNG")
-        except Exception as e:
-            print("PIL skip:", e)
+        except Exception:
+            pass
         PYEOF
 
     - name: Generate and persist fixed Keystore if missing
@@ -62,28 +61,24 @@ jobs:
     - name: Setup Gradle
       uses: gradle/actions/setup-gradle@v3
       with:
-        gradle-version: '8.4'
+        gradle-version: '8.7'
 
-    - name: Build Trial Edition (APK & AAB)
-      run: gradle assembleTrialRelease bundleTrialRelease --no-daemon --stacktrace
+    - name: Build Release AAB, Release APK & Debug APK
+      run: gradle assembleDebug assembleRelease bundleRelease --no-daemon --stacktrace
 
-    - name: Build Pro Edition (APK & AAB)
-      run: gradle assembleProRelease bundleProRelease --no-daemon --stacktrace
-
-    - name: Prepare Play Store Release Package
+    - name: Prepare Release Pack
       run: |
         mkdir -p playstore_release/AAB_PlayStore
         mkdir -p playstore_release/APK_Install
         mkdir -p playstore_release/Visuels_PlayStore
-        cp app/build/outputs/bundle/trialRelease/*.aab playstore_release/AAB_PlayStore/OptiStock-Trial-14Jours-v1.17.aab || true
-        cp app/build/outputs/bundle/proRelease/*.aab playstore_release/AAB_PlayStore/OptiStock-PRO-v1.17.aab || true
-        cp app/build/outputs/apk/trial/release/*.apk playstore_release/APK_Install/OptiStock-Trial-14Jours-v1.17.apk || true
-        cp app/build/outputs/apk/pro/release/*.apk playstore_release/APK_Install/OptiStock-PRO-v1.17.apk || true
-        cp playstore_assets.html playstore_release/Visuels_PlayStore/
+        cp app/build/outputs/bundle/release/*.aab playstore_release/AAB_PlayStore/OptiStock-v2.0-PlayStore.aab || true
+        cp app/build/outputs/apk/release/*.apk playstore_release/APK_Install/OptiStock-v2.0-Release.apk || true
+        cp app/build/outputs/apk/debug/*.apk playstore_release/APK_Install/OptiStock-v2.0-Debug-Test.apk || true
+        cp playstore_assets.html playstore_release/Visuels_PlayStore/ || true
         cp app/src/main/res/drawable/splash_logo.png playstore_release/Visuels_PlayStore/Logo_Original.png || true
 
     - name: Upload Complete Play Store Pack
       uses: actions/upload-artifact@v4
       with:
-        name: OptiStock-Pack-Complet-PlayStore-v1.17
+        name: OptiStock-v2.0-Pack-PlayStore
         path: playstore_release/

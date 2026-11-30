@@ -22,13 +22,15 @@ if (!keystoreFile.exists()) {
 
 android {
     namespace 'com.godev.optistock'
-    compileSdk 34
+    compileSdk 36
 
     defaultConfig {
+        applicationId "com.godev.optistock"
         minSdk 24
-        targetSdk 34
-        versionCode 17
-        versionName "1.17"
+        targetSdk 36
+        versionCode 20
+        versionName "2.0"
+        resValue "string", "app_name", "OptiStock"
     }
 
     aaptOptions {
@@ -46,22 +48,6 @@ android {
             storePassword "optistock123"
             keyAlias "optistock_key"
             keyPassword "optistock123"
-        }
-    }
-
-    flavorDimensions "edition"
-    productFlavors {
-        trial {
-            dimension "edition"
-            applicationId "com.godev.optistock.trial"
-            resValue "string", "app_name", "OptiStock"
-            buildConfigField "boolean", "IS_PRO_VERSION", "false"
-        }
-        pro {
-            dimension "edition"
-            applicationId "com.godev.optistock.pro"
-            resValue "string", "app_name", "OptiStock Pro"
-            buildConfigField "boolean", "IS_PRO_VERSION", "true"
         }
     }
 
@@ -90,4 +76,5 @@ dependencies {
     implementation 'androidx.appcompat:appcompat:1.6.1'
     implementation 'com.google.android.material:material:1.11.0'
     implementation 'com.google.android.gms:play-services-code-scanner:16.1.0'
+    implementation 'com.android.billingclient:billing:7.1.1'
 }
